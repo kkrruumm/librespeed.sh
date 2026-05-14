@@ -8,6 +8,8 @@ CONCURRENT=8 # parallel curl workers per throughput test
 TIMEOUT=10 # curl --connect-timeout
 PING_COUNT=10 # latency samples (1 extra is taken and dropped as warmup)
 CHUNK_MB=100 # per-request download size, librespeed caps at 100
+UL_SIZE_MB=1 # per-request upload body size, 1MB fits inside default nginx client_max_body_size since some librespeed servers seem to vary on this
+UL_BATCH=10 # upload batching
 NO_DL=0
 NO_UL=0
 LIST_ONLY=0
@@ -17,10 +19,12 @@ IPV="" # "-4" or "-6", empty = auto
 IFACE=""
 S_ID=""
 
+SPEEDTEST_TMPDIR=$(mktemp -d) # temp directory for the payloads
+
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 printf '\033[?25l' # hide cursor
-trap 'printf "\033[?25h"' EXIT INT TERM HUP # restore cursor when the script exits
+trap 'printf "\033[?25h"; rm -rf "$SPEEDTEST_TMPDIR"' EXIT INT TERM HUP # restore cursor and clean up when the script exits
 
 for i in curl awk jq ; do
     type "$i" > /dev/null ||
@@ -38,6 +42,7 @@ while [ $# -gt 0 ]; do
         --ping-count) PING_COUNT="$2"; shift ;;
         --concurrent) CONCURRENT="$2"; shift ;;
         --chunk-mb) CHUNK_MB="$2"; shift ;;
+        --ul-size) UL_SIZE_MB="$2"; shift ;;
         --no-download) NO_DL=1 ;;
         --no-upload) NO_UL=1 ;;
         --debug) DEBUG=1 ;;
@@ -57,11 +62,11 @@ spin() {
     pid=$1
     spinstr='|/-\'
     while kill -0 "$pid" 2>/dev/null; do
-        printf ' [%c]  \b\b\b\b\b\b' "$spinstr"
+        printf ' [%c] \b\b\b\b\b' "$spinstr"
         spinstr=${spinstr#?}${spinstr%???}
         sleep 0.2
     done
-    printf '    \b\b\b\b'
+    printf '     \b\b\b\b\b'
 }
 
 # bits/sec to human units
@@ -102,42 +107,55 @@ EOF
 echo "Server: $S_NAME ($S_HOST)"
 
 # latency = (time_starttransfer - time_pretransfer) * 1000 (ms)
-# jitter  = mean of latency_i - latency_{i-1}
+# jitter = mean of latency_i - latency_{i-1}
 # this is a lot less complicated than it looks, tldr-
 # time_pretransfer is the amount of time curl took to finish setup and start receiving
 # time_starttransfer is when the first byte arrived
 # the difference betwewen these is serverside latency, which is theoretically cleaner than RTT due to TCP overhead
-# tail -n +2 drops the first sample
 # awk then computes each ping in MS, sums them for the mean latency, computes current - previous between pings and averages them,
 # which gives us our jitter measurement
 printf "Testing Latency... "
-_tmp=$(mktemp)
+_tmp=$(mktemp "$SPEEDTEST_TMPDIR/tmp.XXXXXX")
+
+# this is a quick check to make sure the server is at least alive before continuing
+_probe=$(curl $CURL_OPTS --max-time 5 -o /dev/null -w '%{response_code}' \
+    "$(url_for "$S_HOST" "$S_PNG")" 2>/dev/null || _probe="000")
+
+case "$_probe" in
+    2*|3*) ;;
+    *) die "Server $S_NAME ping URL is not responding, pick another server with --server or try again." ;;
+esac
+
 (
     i=0
     while [ $i -le "$PING_COUNT" ]; do
-        curl $CURL_OPTS -o /dev/null \
-            -w '%{time_starttransfer} %{time_pretransfer}\n' \
-            "$(url_for "$S_HOST" "$S_PNG")"
+        curl $CURL_OPTS --max-time 5 -o /dev/null \
+            -w '%{time_starttransfer} %{time_pretransfer} %{response_code}\n' \
+            "$(url_for "$S_HOST" "$S_PNG")" || true
         i=$((i+1))
-    done | tail -n +2 | awk '
-        {
+    done | awk '
+        NR==1 { next } # skip the first ping as a warmup
+        $3 >= 200 && $3 < 400 {
             ms = ($1 - $2) * 1000
-            sum += ms
-            if (NR > 1) { d = ms - prev; if (d < 0) d = -d; jit += d }
-            prev = ms; n++
+            sum += ms; n++
+            if (n > 1) jit += (ms > prev ? ms - prev : prev - ms)
+            prev = ms
         }
-        END { printf "%.2f ms (Jitter: %.2f ms)", sum/n, jit/(n-1) }' > "$_tmp"
+        END {
+            if (n < 2) exit 1
+            printf "%.2f ms (Jitter: %.2f ms)", sum/n, jit/(n-1)
+        }' > "$_tmp"
 ) & spin $!
 
+[ ! -s "$_tmp" ] && die "Server $S_NAME ping URL is not responding, pick another server with --server or try again."
 cat "$_tmp"; echo
 rm -f "$_tmp"
 
 run_throughput() {
     _label=$1
     _curl_cmd=$2
-
     printf 'Testing %s... ' "$_label"
-    _tmp=$(mktemp)
+    _tmp=$(mktemp "$SPEEDTEST_TMPDIR/tmp.XXXXXX")
     ( # subshell the whole throughput run so spin can track it
         i=0
         while [ $i -lt "$CONCURRENT" ]; do
@@ -152,7 +170,6 @@ run_throughput() {
                     _bytes=$(( _bytes + ${_b:-0} ))
                 done
                 _we=$(printf '%s000000000' "$(date +%s)") # ending timestamp
-
                 # one summary line per worker
                 awk -v b="$_bytes" -v s="$_ws" -v e="$_we" \
                     'BEGIN { printf "%d %.6f\n", b, (e-s)/1e9 }'
@@ -177,7 +194,6 @@ run_throughput() {
 
 dl_curl() {
     _url="$(url_for "$S_HOST" "$S_DL")?ckSize=$CHUNK_MB&r=${1}_$(printf '%s000000000' "$(date +%s)")"
-
     # || true so a curl --max-time exit doesnt trip set -e and
     # kill the worker subshell mid-loop
     curl $CURL_OPTS --max-time "$2" -o /dev/null \
@@ -185,11 +201,20 @@ dl_curl() {
 }
 
 ul_curl() {
-    _url="$(url_for "$S_HOST" "$S_UL")?r=$1"
-    dd if=/dev/zero bs=1M count=1000 2>/dev/null | \
-        curl $CURL_OPTS --max-time "$2" --data-binary @- -o /dev/null \
-            -w '%{size_upload}\n' "$_url" || true
+    _url="$(url_for "$S_HOST" "$S_UL")"
+    curl $CURL_OPTS --max-time "$2" -X POST -T "$UL_PAYLOAD" \
+        -H 'Content-Type: application/octet-stream' \
+        -o /dev/null -w '%{size_upload}\n' \
+        "${_url}?r=[0-$((UL_BATCH-1))]" 2>/dev/null |
+        awk '{s+=$1} END {print s+0}' || true
 }
 
 [ "$NO_DL" = "0" ] && run_throughput "Download" dl_curl
-[ "$NO_UL" = "0" ] && run_throughput "Upload"   ul_curl
+
+if [ "$NO_UL" = 0 ]; then
+    UL_PAYLOAD=$(mktemp "$SPEEDTEST_TMPDIR/tmp.XXXXXX")
+    dd if=/dev/urandom of="$UL_PAYLOAD" bs=1M count="$UL_SIZE_MB" 2>/dev/null ||
+        die "Failed to generate upload payload"
+
+    run_throughput "Upload" ul_curl
+fi
